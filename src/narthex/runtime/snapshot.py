@@ -43,6 +43,7 @@ class Snapshot:
     state: dict[str, Any]
     next_nodes: list[str]
     path: str | None = None
+    approval_options: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return to_jsonable(self)
@@ -92,6 +93,7 @@ def create_snapshot(
     topology: dict[str, Any],
     state: dict[str, Any],
     next_nodes: list[str],
+    approval_options: dict[str, Any] | None = None,
 ) -> Snapshot:
     return Snapshot(
         snapshot_id=snapshot_id,
@@ -107,4 +109,5 @@ def create_snapshot(
         topology=topology,
         state=state,
         next_nodes=next_nodes,
+        approval_options=approval_options,
     )

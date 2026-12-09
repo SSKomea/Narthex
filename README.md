@@ -145,6 +145,7 @@ YAML 解析器实现的是安全的 YAML 子集：嵌套映射、列表、标量
 narthex run <topology>       运行拓扑
 narthex validate <topology>  校验拓扑、DAG 与能力声明
 narthex inspect <path>       查看 summary.json / audit.jsonl
+narthex decide <snapshot> <approve|deny>  决定当前待审批事项
 narthex replay <snapshot>    从快照创建分支并继续执行
 narthex verify <audit>       校验审计哈希链
 narthex demo                 运行内置混合拓扑
@@ -161,6 +162,17 @@ python3.12 run.py run examples/mixed_delivery.yaml `
 ```
 
 `--no-auto-approve` 时，未列入 `--approve-node` 的 Cathedral 节点会升级为 `escalate`；可以用 `--deny-node` 演示审批阻断与分支回放。
+
+### 等待人工审批并继续原运行
+
+```powershell
+narthex run examples/mixed_delivery.yaml --run-root .narthex-runs --manual-approval
+narthex decide "<上一步显示的审批文件路径>" approve --reason "确认变更范围"
+```
+
+`--manual-approval` 会在自动评审通过后保存提案、工具参数及权限范围，等待人工决定。可用 `inspect` 查看待审运行，或读取 JSON 结果的 `pending_approval_path`。批准后，已保存的提案会在原运行中执行，继续使用同一份审计日志。如果遇到下一个审批点，使用新显示的文件路径。拒绝时该节点以阻断状态结束。等待审批或被拒绝时退出码为 2。
+
+Python 调用者可设置 `RuntimeOptions(manual_approval=True)`，再调用 `runtime.resume(result.pending_approval_path, decision="approve")`。自定义审批 Provider 可以通过返回 `None` 请求人工决定。待审批工具参数须使用 JSON 数据。
 
 ## 编程接口
 
@@ -232,7 +244,7 @@ $env:NARTHEX_LLM_BASE_URL = "http://localhost:11434/v1"
 | 调用缓存 | `llm/provider.py::CachedProvider` | 相同提示词只请求一次，回放/重跑结果稳定且省成本 |
 | 传输重试 | `llm/provider.py::OpenAICompatProvider` | 429/5xx 等瞬时错误自动退避重试，效率不因单次抖动而崩 |
 
-无法解析的评审输出会落入保守默认（Cathedral → `escalate`，Bazaar → `challenge`），因此坏输出只会收紧权限而不会放宽权限。
+无法解析的评审输出会落入保守默认（Cathedral → `escalate`，Bazaar → `challenge`）。Cathedral 的模型调用失败时也会升级处理，并记录原因。
 
 ## 能力边界
 
@@ -266,7 +278,7 @@ $env:NARTHEX_LLM_BASE_URL = "http://localhost:11434/v1"
 - 审批阻断点
 - 节点失败点
 
-快照保存拓扑、任务、已完成节点结果、Token、分歧度和剩余节点。`replay` 会保留分支点之前的结果，只重新执行该节点及其后续节点，并生成新的 `branch_id` 与 `parent_run_id`。
+快照保存拓扑、任务、已完成节点结果、Token、分歧度和剩余节点。`replay` 会确认起点之前的节点都已完成，把它们的结果和当时的文件恢复到新分支，再从指定起点继续执行。旧快照可以从已记录的演示写入参数恢复文件。每条分支生成新的 `branch_id`，并用 `parent_run_id` 指向来源运行。
 
 ## 测试
 
@@ -307,8 +319,8 @@ Code/
 
 - 接入真实模型：`build_llm_registry(topology)` 会将拓扑内所有 Agent 包装为 `LLMAgent`，默认经 `NARTHEX_LLM_*` 环境变量选择后端；未设置时自动退回离线确定性后端。
 - 文本分歧度使用 Jaccard 距离，适合演示和可解释基线；生产环境可替换为 embedding 距离或独立评审 Agent。
-- 当前回放是“重新执行分支点及后续节点”，不会序列化任意 Python 对象；LLM Agent 通过提示词缓存保证回放确定性。
-- 审批 Provider 当前提供自动/录制实现；接入人工审批时实现 `ApprovalProvider.decide` 即可。
+- 回放会重新执行分支点及后续节点。LLM 提示词缓存的有效期为当前进程，跨进程执行可能得到不同的模型结果。
+- 分支恢复运行目录中的文件。外部系统中的工具动作需要由集成方处理重复执行。
 
 ## License
 

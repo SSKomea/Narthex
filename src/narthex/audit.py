@@ -69,12 +69,14 @@ def _event_digest(data: dict[str, Any]) -> str:
 class AuditLog:
     """Writes one hash-chained JSON object per line."""
 
-    def __init__(self, path: str | Path, run_id: str) -> None:
+    def __init__(
+        self, path: str | Path, run_id: str, *, after: AuditEvent | None = None
+    ) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.run_id = run_id
-        self.seq = 0
-        self.prev_hash = GENESIS_HASH
+        self.seq = after.seq if after else 0
+        self.prev_hash = after.hash if after else GENESIS_HASH
         self._file = self.path.open("a", encoding="utf-8", newline="\n")
 
     def emit(

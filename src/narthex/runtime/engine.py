@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import secrets
 import traceback
@@ -11,10 +12,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
-from ..audit import AuditLog
+from ..audit import AuditEvent, AuditLog, read_events, verify_audit
 from ..capabilities import CapabilityPolicy, capability_grants
 from ..errors import NarthexError
-from ..events import EventKind
+from ..events import EventKind, to_jsonable
 from ..governance import ExecutionSignals, GovernanceDecision, TopologyGovernor, text_divergence
 from ..models import Mode, NodeSpec, Topology
 from .agents import (
@@ -27,9 +28,10 @@ from .agents import (
     ReviewDecision,
 )
 from .approval import ApprovalContext, ApprovalProvider, AutoApprovalProvider
+from .artifacts import capture_artifacts, inherit_artifacts
 from .snapshot import Snapshot, create_snapshot, safe_component
 from .state import NodeResult, RunResult, RunState
-from .tools import ToolInvoker, ToolRegistry
+from .tools import ToolAction, ToolInvoker, ToolRegistry
 
 
 def _utc_now() -> str:
@@ -47,6 +49,7 @@ class RuntimeOptions:
     denied_nodes: frozenset[str] = frozenset()
     max_rounds: int | None = None
     snapshot_every_node: bool | None = None
+    manual_approval: bool | None = None
 
     def merged(self, override: "RuntimeOptions | None") -> "RuntimeOptions":
         if override is None:
@@ -69,6 +72,11 @@ class RuntimeOptions:
                 override.snapshot_every_node
                 if override.snapshot_every_node is not None
                 else self.snapshot_every_node
+            ),
+            manual_approval=(
+                override.manual_approval
+                if override.manual_approval is not None
+                else self.manual_approval
             ),
         )
 
@@ -134,6 +142,18 @@ class NarthexRuntime:
         if start_node not in plan:
             raise NarthexError(f"replay node not found in topology: {start_node!r}")
         start_index = plan.index(start_node)
+        retained = plan[:start_index]
+        missing = [
+            node_id for node_id in retained
+            if node_id not in state.completed
+            or node_id not in state.results
+            or state.results[node_id].status != "completed"
+        ]
+        if missing:
+            raise NarthexError(
+                f"cannot replay from {start_node!r}; unfinished earlier nodes: "
+                + ", ".join(missing)
+            )
 
         # Keep results before the replay point and discard outcomes that will
         # be recomputed on this branch.
@@ -145,6 +165,7 @@ class NarthexRuntime:
         state.max_divergence = max(
             (result.divergence for result in state.results.values()), default=0.0
         )
+        state.last_mode = state.results[retained[-1]].mode if retained else None
         state.parent_run_id = snap.run_id
         state.branch_id = f"{snap.branch_id or snap.run_id}/replay-{secrets.token_hex(2)}"
         state.replay_from = start_node
@@ -161,6 +182,65 @@ class NarthexRuntime:
             replay_snapshot=snap,
         )
 
+    def resume(
+        self, snapshot: str | Path, *, decision: ReviewDecision | str, rationale: str = ""
+    ) -> RunResult:
+        """Decide one waiting approval and continue the original run."""
+        decision = ReviewDecision.parse(decision)
+        if decision not in (ReviewDecision.APPROVE, ReviewDecision.DENY):
+            raise NarthexError("manual decision must be approve or deny")
+        path = Path(snapshot).resolve()
+        run_dir = path.parent.parent
+        if path.parent.name != "snapshots" or not path.is_file():
+            raise NarthexError("provide a pending approval snapshot from its run directory")
+
+        lock = run_dir / "approval.lock"
+        try:
+            lock.touch(exist_ok=False)
+        except FileExistsError as exc:
+            raise NarthexError("an approval is already being processed") from exc
+        try:
+            raw = path.read_bytes()
+            snap = Snapshot.from_dict(json.loads(raw))
+            audit_path = run_dir / "audit.jsonl"
+            ok, message = verify_audit(audit_path)
+            if not ok:
+                raise NarthexError(f"cannot continue run: {message}")
+            last = read_events(audit_path)[-1]
+            if (
+                last.kind != EventKind.RUN_PENDING_APPROVAL
+                or last.run_id != snap.run_id
+                or last.node_id != snap.node_id
+                or last.payload.get("snapshot") != path.name
+                or last.payload.get("snapshot_hash") != hashlib.sha256(raw).hexdigest()
+                or run_dir.name != safe_component(snap.run_id)
+                or snap.reason != "pending_approval"
+                or snap.approval_options is None
+            ):
+                raise NarthexError("this approval snapshot is no longer current or has changed")
+
+            saved = dict(snap.approval_options)
+            saved["approved_nodes"] = frozenset(saved["approved_nodes"])
+            saved["denied_nodes"] = frozenset(saved["denied_nodes"])
+            options = RuntimeOptions(**saved, run_root=run_dir.parent, run_id=snap.run_id)
+            runtime = NarthexRuntime(
+                Topology.from_dict(snap.topology), self.agents, tools=self.tools,
+                options=options, approval_provider=self.approval_provider,
+            )
+            return runtime._run(
+                snap.task,
+                options,
+                restore_state=RunState.from_dict(snap.state),
+                start_node=snap.node_id,
+                replay_snapshot=None,
+                resume_after=last,
+                human_review=Review(
+                    decision, rationale.strip() or "人工审批决定", token_cost=0
+                ),
+            )
+        finally:
+            lock.unlink()
+
     # ------------------------------------------------------------------
     # Main loop
     # ------------------------------------------------------------------
@@ -172,16 +252,22 @@ class NarthexRuntime:
         restore_state: RunState | None,
         start_node: str | None,
         replay_snapshot: Snapshot | None,
+        resume_after: AuditEvent | None = None,
+        human_review: Review | None = None,
     ) -> RunResult:
         self.topology.validate()
-        run_id = self._allocate_run_id(options.run_id)
+        run_id = resume_after.run_id if resume_after else self._allocate_run_id(options.run_id)
         run_dir = self.run_root / safe_component(run_id)
-        run_dir.mkdir(parents=True, exist_ok=False)
         artifacts_dir = run_dir / "artifacts"
-        artifacts_dir.mkdir()
+        if resume_after is None:
+            run_dir.mkdir(parents=True, exist_ok=False)
+            artifacts_dir.mkdir()
         audit_path = run_dir / "audit.jsonl"
-        audit = AuditLog(audit_path, run_id)
-        self._snapshot_paths = []
+        audit = AuditLog(audit_path, run_id, after=resume_after)
+        self._snapshot_paths = (
+            [str(path) for path in sorted((run_dir / "snapshots").glob("*.json"))]
+            if resume_after else []
+        )
 
         if restore_state is None:
             state = RunState(run_id=run_id, task=task, status="running", branch_id=run_id)
@@ -197,9 +283,17 @@ class NarthexRuntime:
             auto_approve=True if options.auto_approve is None else options.auto_approve,
             approved_nodes=options.approved_nodes,
             denied_nodes=options.denied_nodes,
+            wait_for_human=bool(options.manual_approval),
         )
 
-        if replay_snapshot is None:
+        if resume_after is not None:
+            audit.emit(
+                EventKind.RUN_RESUMED,
+                node_id=start_node,
+                mode=state.last_mode,
+                snapshot=resume_after.payload["snapshot"],
+            )
+        elif replay_snapshot is None:
             audit.emit(
                 EventKind.RUN_STARTED,
                 mode=state.last_mode,
@@ -219,26 +313,67 @@ class NarthexRuntime:
                 parent_run_id=replay_snapshot.run_id,
             )
 
+        pending_path: Path | None = None
         try:
+            if replay_snapshot is not None:
+                source = self.run_root / safe_component(replay_snapshot.run_id)
+                if replay_snapshot.path:
+                    snapshot_path = Path(replay_snapshot.path).resolve()
+                    if snapshot_path.parent.name == "snapshots":
+                        adjacent = snapshot_path.parent.parent
+                        if (adjacent / "artifact-blobs").is_dir():
+                            source = adjacent
+                inherit_artifacts(
+                    source, run_dir, (state.results[node_id] for node_id in plan[:start_index])
+                )
             for index in range(start_index, len(plan)):
                 node_id = plan[index]
                 if node_id in state.completed:
                     continue
                 node_task = self.topology.nodes[node_id].task or task
-                node_result = self._execute_node(
-                    node_id=node_id,
-                    task=node_task,
-                    state=state,
-                    audit=audit,
-                    run_dir=run_dir,
-                    artifacts_dir=artifacts_dir,
-                    plan=plan,
-                    plan_index=index,
-                    options=options,
-                    approval_provider=approval_provider,
-                )
+                if human_review is not None and index == start_index:
+                    waiting = state.results[node_id]
+                    self._audit_review(
+                        audit, node_id=node_id, reviewer_id="human", review=human_review,
+                        mode=Mode.CATHEDRAL, round_index=0, direction="manual_gate",
+                    )
+                    waiting.reviews.append(human_review.to_dict())
+                    node_result = self._finish_cathedral(
+                        node=self.topology.nodes[node_id], result=waiting,
+                        blocked=human_review if human_review.decision is ReviewDecision.DENY else None,
+                        state=state, audit=audit, run_dir=run_dir, artifacts_dir=artifacts_dir,
+                        plan=plan, plan_index=index,
+                    )
+                else:
+                    node_result = self._execute_node(
+                        node_id=node_id,
+                        task=node_task,
+                        state=state,
+                        audit=audit,
+                        run_dir=run_dir,
+                        artifacts_dir=artifacts_dir,
+                        plan=plan,
+                        plan_index=index,
+                        options=options,
+                        approval_provider=approval_provider,
+                    )
+                if node_result.status == "pending_approval":
+                    saved = dataclasses.asdict(options)
+                    del saved["run_id"], saved["run_root"]
+                    pending_path = self._write_snapshot(
+                        state=state, audit=audit, run_dir=run_dir, plan=plan,
+                        plan_index=index, node_id=node_id, reason="pending_approval",
+                        mode=Mode.CATHEDRAL.value, approval_options=to_jsonable(saved),
+                    )
+                    audit.emit(
+                        EventKind.RUN_PENDING_APPROVAL,
+                        node_id=node_id, mode=Mode.CATHEDRAL,
+                        snapshot=pending_path.name,
+                        snapshot_hash=hashlib.sha256(pending_path.read_bytes()).hexdigest(),
+                    )
                 if node_result.status != "completed":
                     break
+                node_result.artifact_manifest = capture_artifacts(run_dir)
 
             if state.status == "running":
                 state.status = "completed"
@@ -249,12 +384,12 @@ class NarthexRuntime:
                     total_tokens=state.total_tokens,
                     max_divergence=state.max_divergence,
                 )
-                if replay_snapshot is not None:
+                if state.parent_run_id is not None:
                     audit.emit(
                         EventKind.REPLAY_COMPLETED,
                         mode=state.last_mode,
-                        from_node=start_node,
-                        parent_run_id=replay_snapshot.run_id,
+                        from_node=state.replay_from,
+                        parent_run_id=state.parent_run_id,
                     )
             elif state.status == "blocked":
                 audit.emit(
@@ -284,6 +419,8 @@ class NarthexRuntime:
             audit.close()
 
         run_result = self._build_result(state, run_dir, audit_path, plan)
+        if pending_path is not None and state.status == "pending_approval":
+            run_result.pending_approval_path = str(pending_path)
         self._write_summary(run_dir, run_result)
         return run_result
 
@@ -765,7 +902,7 @@ class NarthexRuntime:
 
         actions, tools, action_error = self._execute_actions(
             node=node,
-            output=current,
+            proposed_actions=current.actions,
             caps=caps,
             state=state,
             audit=audit,
@@ -867,6 +1004,7 @@ class NarthexRuntime:
 
         approver_reviews: list[Review] = []
         blocked: Review | None = None
+        awaiting_human = False
         if node.approval.required:
             for approver_id in node.approval.approvers:
                 reviewer = self.agents.get(approver_id)
@@ -919,31 +1057,32 @@ class NarthexRuntime:
                         metadata={"scope": sorted(node.approval.scope)},
                     )
                 )
-                node_tokens += provider_review.token_cost
-                state.total_tokens += provider_review.token_cost
-                approver_reviews.append(provider_review)
-                self._audit_review(
-                    audit,
-                    node_id=node.id,
-                    reviewer_id="policy",
-                    review=provider_review,
-                    mode=Mode.CATHEDRAL,
-                    round_index=0,
-                    direction="policy_gate",
-                )
-                if provider_review.decision in (
-                    ReviewDecision.DENY,
-                    ReviewDecision.ESCALATE,
-                ):
-                    blocked = provider_review
-                elif provider_review.decision not in (
-                    ReviewDecision.APPROVE,
-                    ReviewDecision.ENDORSE,
-                ):
-                    blocked = Review(
-                        ReviewDecision.DENY,
-                        f"策略审批返回了非审批决定 {provider_review.decision.value}",
+                if provider_review is None:
+                    awaiting_human = True
+                else:
+                    node_tokens += provider_review.token_cost
+                    state.total_tokens += provider_review.token_cost
+                    approver_reviews.append(provider_review)
+                    self._audit_review(
+                        audit,
+                        node_id=node.id,
+                        reviewer_id="policy",
+                        review=provider_review,
+                        mode=Mode.CATHEDRAL,
+                        round_index=0,
+                        direction="policy_gate",
                     )
+                    if provider_review.decision in (
+                        ReviewDecision.DENY, ReviewDecision.ESCALATE,
+                    ):
+                        blocked = provider_review
+                    elif provider_review.decision not in (
+                        ReviewDecision.APPROVE, ReviewDecision.ENDORSE,
+                    ):
+                        blocked = Review(
+                            ReviewDecision.DENY,
+                            f"策略审批返回了非审批决定 {provider_review.decision.value}",
+                        )
         else:
             audit.emit(
                 EventKind.APPROVAL_GRANTED,
@@ -955,6 +1094,46 @@ class NarthexRuntime:
             )
 
         reviews.extend(review.to_dict() for review in approver_reviews)
+        result = NodeResult(
+            node_id=node.id,
+            agent_id=node.agent,
+            mode=Mode.CATHEDRAL.value,
+            status="pending_approval" if awaiting_human else "running",
+            output=output.content,
+            confidence=output.confidence,
+            token_cost=node_tokens,
+            reviews=reviews,
+            actions=[action.to_dict() for action in output.actions],
+            decision_reasons=list(decision.reasons),
+            divergence=divergence,
+            started_at=started_at,
+        )
+        if awaiting_human:
+            # A decision made later must apply to these exact tool arguments.
+            if json.loads(json.dumps(result.actions, allow_nan=False)) != result.actions:
+                raise NarthexError("manual approval requires JSON tool arguments")
+            result.metadata["approval_scope"] = sorted(node.approval.scope)
+            state.results[node.id] = result
+            state.status = "pending_approval"
+            return result
+        return self._finish_cathedral(
+            node=node, result=result, blocked=blocked, state=state, audit=audit,
+            run_dir=run_dir, artifacts_dir=artifacts_dir, plan=plan, plan_index=plan_index,
+        )
+
+    def _finish_cathedral(
+        self,
+        *,
+        node: NodeSpec,
+        result: NodeResult,
+        blocked: Review | None,
+        state: RunState,
+        audit: AuditLog,
+        run_dir: Path,
+        artifacts_dir: Path,
+        plan: tuple[str, ...],
+        plan_index: int,
+    ) -> NodeResult:
         if blocked is not None:
             audit.emit(
                 EventKind.NODE_BLOCKED,
@@ -979,23 +1158,9 @@ class NarthexRuntime:
                 f"approval {blocked.decision.value} for node {node.id}: "
                 f"{blocked.rationale}"
             )
-            result = NodeResult(
-                node_id=node.id,
-                agent_id=node.agent,
-                mode=Mode.CATHEDRAL.value,
-                status="blocked",
-                output=output.content,
-                confidence=output.confidence,
-                token_cost=node_tokens,
-                capabilities=[],
-                reviews=reviews,
-                actions=[action.to_dict() for action in output.actions],
-                decision_reasons=list(decision.reasons),
-                divergence=divergence,
-                error=state.error,
-                started_at=started_at,
-                ended_at=_utc_now(),
-            )
+            result.status = "blocked"
+            result.error = state.error
+            result.ended_at = _utc_now()
             state.results[node.id] = result
             return result
 
@@ -1011,7 +1176,7 @@ class NarthexRuntime:
         )
         actions, tools, action_error = self._execute_actions(
             node=node,
-            output=output,
+            proposed_actions=[ToolAction(**action) for action in result.actions],
             caps=caps,
             state=state,
             audit=audit,
@@ -1026,31 +1191,19 @@ class NarthexRuntime:
                 run_dir=run_dir,
                 plan=plan,
                 plan_index=plan_index,
-                started_at=started_at,
-                decision=decision,
+                started_at=result.started_at or _utc_now(),
+                decision=GovernanceDecision(Mode.CATHEDRAL, tuple(result.decision_reasons)),
                 error=action_error,
-                token_cost=node_tokens,
-                divergence=divergence,
-                reviews=reviews,
+                token_cost=result.token_cost,
+                divergence=result.divergence,
+                reviews=result.reviews,
             )
 
-        result = NodeResult(
-            node_id=node.id,
-            agent_id=node.agent,
-            mode=Mode.CATHEDRAL.value,
-            status="completed",
-            output=output.content,
-            confidence=output.confidence,
-            token_cost=node_tokens,
-            capabilities=sorted(caps),
-            reviews=reviews,
-            actions=actions,
-            tools=tools,
-            decision_reasons=list(decision.reasons),
-            divergence=divergence,
-            started_at=started_at,
-            ended_at=_utc_now(),
-        )
+        result.status = "completed"
+        result.capabilities = sorted(caps)
+        result.actions = actions
+        result.tools = tools
+        result.ended_at = _utc_now()
         return self._complete_node(state, audit, result)
 
     # ------------------------------------------------------------------
@@ -1072,7 +1225,7 @@ class NarthexRuntime:
         self,
         *,
         node: NodeSpec,
-        output: AgentOutput,
+        proposed_actions: list[ToolAction],
         caps: frozenset[str],
         state: RunState,
         audit: AuditLog,
@@ -1092,7 +1245,7 @@ class NarthexRuntime:
             audit=audit,
             metadata=node.metadata,
         )
-        for action in output.actions:
+        for action in proposed_actions:
             record = action.to_dict()
             try:
                 tool = self.tools.get(action.tool)
@@ -1302,6 +1455,7 @@ class NarthexRuntime:
         node_id: str,
         reason: str,
         mode: str,
+        approval_options: dict[str, Any] | None = None,
     ) -> Path:
         snapshot_id = f"snap-{state.run_id}-{audit.seq + 1:04d}"
         snapshot = create_snapshot(
@@ -1317,6 +1471,7 @@ class NarthexRuntime:
             topology=self.topology.to_dict(),
             state=state.to_dict(),
             next_nodes=list(plan[plan_index:]),
+            approval_options=approval_options,
         )
         path = snapshot.save(run_dir / "snapshots", audit.seq + 1)
         self._snapshot_paths.append(str(path))

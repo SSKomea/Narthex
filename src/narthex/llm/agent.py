@@ -4,8 +4,8 @@ The agent never lets a model failure change governance semantics:
 
 1. Same prompt contract for every backend.
 2. One repair round when the answer breaks the contract.
-3. Deterministic :class:`DemoAgent` fallback when the model still fails,
-   so a run always produces valid ``AgentOutput`` / ``Review`` values.
+3. Deterministic :class:`DemoAgent` fallback for proposals and Bazaar
+   reviews. Cathedral review transport failures escalate.
 4. Token accounting always uses the model-agnostic ``estimate_tokens``,
    so Governor budgets behave identically across providers.
 """
@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..models import AgentSpec, Topology
+from ..models import AgentSpec, Mode, Topology
 from ..runtime.agents import (
     AgentContext,
     AgentOutput,
@@ -22,6 +22,7 @@ from ..runtime.agents import (
     DemoAgent,
     Review,
     ReviewContext,
+    ReviewDecision,
     estimate_tokens,
 )
 from .contracts import (
@@ -121,6 +122,12 @@ class LLMAgent(BaseAgent):
             text = self._call(system, prompt)
             return self.review_contract.parse(text, context.mode)
         except LLMProviderError:
+            if context.mode is Mode.CATHEDRAL:
+                return Review(
+                    decision=ReviewDecision.ESCALATE,
+                    rationale="审批模型不可用，需人工处理",
+                    confidence=0.0,
+                )
             fallback = self._fallback.review(context)
             return Review(
                 decision=fallback.decision,

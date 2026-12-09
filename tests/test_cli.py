@@ -9,13 +9,57 @@ from pathlib import Path
 
 import _bootstrap  # noqa: F401
 
-from narthex.audit import verify_audit
+from narthex.audit import read_events, verify_audit
 from narthex.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class CliTests(unittest.TestCase):
+    def test_manual_approval_continues_the_same_run(self) -> None:
+        def call(*args: str):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = main([*args, "--json"])
+            return code, json.loads(output.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            code, waiting = call(
+                "run", str(ROOT / "examples" / "mixed_delivery.yaml"),
+                "--run-root", tmp, "--manual-approval",
+            )
+            self.assertEqual(code, 2)
+            self.assertEqual(waiting["status"], "pending_approval")
+            approved_file = Path(waiting["run_dir"]) / "artifacts" / "approved-change.md"
+            self.assertFalse(approved_file.exists())
+            request = waiting["results"]["production_change"]
+            self.assertEqual(request["metadata"]["approval_scope"], ["execute", "propose"])
+            write = next(action for action in request["actions"] if action["tool"] == "work.write")
+
+            first = waiting["pending_approval_path"]
+            code, next_wait = call("decide", first, "approve", "--reason", "同意本次修改")
+            self.assertEqual(code, 2)
+            self.assertEqual(next_wait["status"], "pending_approval")
+            self.assertEqual(next_wait["run_id"], waiting["run_id"])
+            self.assertEqual(approved_file.read_text(encoding="utf-8"), write["args"]["content"])
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["decide", first, "approve"]), 1)
+
+            code, finished = call("decide", next_wait["pending_approval_path"], "approve")
+            self.assertEqual(code, 0)
+            self.assertEqual(finished["run_id"], waiting["run_id"])
+            self.assertEqual(finished["status"], "completed")
+            self.assertTrue(verify_audit(finished["audit_path"])[0])
+            events = read_events(finished["audit_path"])
+            self.assertEqual(
+                sum(e.kind == "propose" and e.node_id == "production_change" for e in events),
+                1,
+            )
+            self.assertIn(
+                "同意本次修改",
+                [e.payload["rationale"] for e in events if e.agent_id == "human"],
+            )
+
     def test_validate(self) -> None:
         output = io.StringIO()
         with contextlib.redirect_stdout(output):

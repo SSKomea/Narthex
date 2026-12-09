@@ -132,8 +132,8 @@ Cathedral 节点先生成提案，再进入审批门：
 
 1. 生成阶段只拥有提案类能力，不能写入。
 2. 审批前写入快照，确保拒绝后可以从该点回放。
-3. 每个 `approvers` 与 `ApprovalProvider` 都返回 `approve / deny / escalate`。
-4. 任一否决或升级即阻断。
+3. 每个 `approvers` 返回 `approve / deny / escalate`。评审通过后，`ApprovalProvider` 可作出决定，也可返回 `None` 等待人工处理。
+4. 否决或升级会阻断。等待人工处理时保存提案、工具参数和审批范围。批准后在原运行中执行保存的动作，审批决定继续写入同一条审计链。
 5. 批准后，能力集收窄为 `declared capabilities ∩ approval.scope`；省略 scope 时只保留提案侧能力。
 6. `ToolInvoker` 在真正执行时再次校验能力。
 
@@ -164,7 +164,7 @@ Cathedral 节点先生成提案，再进入审批门：
 
 - 拓扑完整定义
 - 任务文本
-- 已完成节点结果
+- 已完成节点结果及当时的文件清单。文件内容由运行目录的 `artifact-blobs/` 保存，内容相同的文件共享一份存档。
 - 当前累计 Token、最大分歧度、最后模式
 - 分支与父运行 ID
 - 从当前节点开始的剩余执行计划
@@ -174,8 +174,8 @@ Cathedral 节点先生成提案，再进入审批门：
 ```mermaid
 flowchart LR
     S[加载快照] --> T[重建拓扑与运行状态]
-    T --> C[保留分支点之前的结果]
-    C --> X[删除分支点及之后的结果]
+    T --> C[检查起点前的节点已完成]
+    C --> X[恢复前置节点结果和对应的文件]
     X --> R[重新执行分支点及后续节点]
     R --> A[新 run_id + branch_id]
     A --> P[parent_run_id 指向原运行]
@@ -228,7 +228,7 @@ flowchart LR
 
 关键不变量：
 
-1. **治理语义不变**：无论后端如何措辞，`normalize_decision` 只产出 `endorse / challenge / approve / deny / escalate` 五个规范决策；解析失败时 Bazaar 落到 `challenge`、Cathedral 落到 `escalate`（只收紧、不放宽权限）。
+1. **治理语义不变**：`normalize_decision` 将评审映射为 `endorse / challenge / approve / deny / escalate`。解析失败时 Bazaar 落到 `challenge`、Cathedral 落到 `escalate`。Cathedral 的模型调用失败也会触发 `escalate`。
 2. **预算口径不变**：`LLMAgent` 忽略厂商 usage 上报，始终用 `estimate_tokens(content)` 计入 Governor 的 `token_budget`。
 3. **共识口径不变**：分歧度使用 Jaccard 距离，与模型风格无关。
 4. **运行不中断**：契约破坏先修复重试，仍失败回退确定性 Agent；工具副作用仍受能力边界与审批门约束。

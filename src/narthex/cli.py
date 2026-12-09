@@ -28,7 +28,7 @@ def _write_json(data: Any) -> None:
 def _result_exit_code(result: RunResult) -> int:
     if result.status == "completed":
         return 0
-    if result.status == "blocked":
+    if result.status in ("blocked", "pending_approval"):
         return 2
     return 1
 
@@ -46,6 +46,18 @@ def _print_result(result: RunResult) -> None:
     print(f"snapshots   : {len(result.snapshot_paths)}")
     if result.error:
         print(f"error       : {result.error}")
+    if result.pending_approval_path:
+        pending = next(
+            node for node in result.results.values() if node.status == "pending_approval"
+        )
+        print(f"待审批节点   : {pending.node_id}")
+        print(f"审批文件     : {result.pending_approval_path}")
+        _write_json({
+            "proposal": pending.output,
+            "actions": pending.actions,
+            "scope": pending.metadata["approval_scope"],
+        })
+        return
     if result.final_output:
         print("\n--- final output ---")
         print(result.final_output)
@@ -60,6 +72,7 @@ def _build_runtime(
     approved_nodes: list[str],
     denied_nodes: list[str],
     max_rounds: int | None,
+    manual_approval: bool = False,
 ) -> NarthexRuntime:
     return NarthexRuntime(
         topology,
@@ -72,6 +85,7 @@ def _build_runtime(
             approved_nodes=frozenset(approved_nodes),
             denied_nodes=frozenset(denied_nodes),
             max_rounds=max_rounds,
+            manual_approval=manual_approval,
         ),
     )
 
@@ -86,6 +100,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         approved_nodes=args.approve_node,
         denied_nodes=args.deny_node,
         max_rounds=args.max_rounds,
+        manual_approval=args.manual_approval,
     )
     result = runtime.run(args.task)
     if args.json:
@@ -151,6 +166,7 @@ def _cmd_replay(args: argparse.Namespace) -> int:
         approved_nodes=args.approve_node,
         denied_nodes=args.deny_node,
         max_rounds=args.max_rounds,
+        manual_approval=args.manual_approval,
     )
     result = runtime.replay(
         snapshot,
@@ -168,6 +184,22 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     ok, message = verify_audit(args.audit)
     print(("OK: " if ok else "FAILED: ") + message)
     return 0 if ok else 1
+
+
+def _cmd_decide(args: argparse.Namespace) -> int:
+    snapshot = Snapshot.load(args.snapshot)
+    topology = Topology.from_dict(snapshot.topology)
+    runtime = NarthexRuntime(
+        topology, build_demo_registry(topology), tools=build_demo_tools()
+    )
+    result = runtime.resume(
+        args.snapshot, decision=args.decision, rationale=args.reason
+    )
+    if args.json:
+        _write_json(result.to_dict())
+    else:
+        _print_result(result)
+    return _result_exit_code(result)
 
 
 def _cmd_demo(args: argparse.Namespace) -> int:
@@ -207,6 +239,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--run-root", default="runs")
     run.add_argument("--run-id")
     run.add_argument("--no-auto-approve", dest="auto_approve", action="store_false")
+    run.add_argument("--manual-approval", action="store_true", help="暂停并等待人工审批")
     run.set_defaults(auto_approve=True)
     run.add_argument("--approve-node", action="append", default=[])
     run.add_argument("--deny-node", action="append", default=[])
@@ -230,12 +263,20 @@ def build_parser() -> argparse.ArgumentParser:
     replay.add_argument("--run-root", default="runs")
     replay.add_argument("--run-id")
     replay.add_argument("--no-auto-approve", dest="auto_approve", action="store_false")
+    replay.add_argument("--manual-approval", action="store_true", help="暂停并等待人工审批")
     replay.set_defaults(auto_approve=True)
     replay.add_argument("--approve-node", action="append", default=[])
     replay.add_argument("--deny-node", action="append", default=[])
     replay.add_argument("--max-rounds", type=int)
     replay.add_argument("--json", action="store_true")
     replay.set_defaults(func=_cmd_replay)
+
+    decide = subparsers.add_parser("decide", help="批准或拒绝待审批节点")
+    decide.add_argument("snapshot", help="待审批快照文件")
+    decide.add_argument("decision", choices=("approve", "deny"))
+    decide.add_argument("--reason", default="")
+    decide.add_argument("--json", action="store_true")
+    decide.set_defaults(func=_cmd_decide)
 
     verify = subparsers.add_parser("verify", help="校验审计哈希链")
     verify.add_argument("audit")

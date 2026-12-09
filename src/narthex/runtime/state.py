@@ -27,6 +27,7 @@ class NodeResult:
     started_at: str | None = None
     ended_at: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    artifact_manifest: dict[str, str] | None = None
 
     def to_view(self) -> dict[str, Any]:
         return {
@@ -122,6 +123,7 @@ class RunResult:
     parent_run_id: str | None = None
     replay_from: str | None = None
     error: str | None = None
+    pending_approval_path: str | None = None
 
     def mode_counts(self) -> dict[str, int]:
         counts: dict[str, int] = {}
@@ -144,6 +146,7 @@ class RunResult:
             "parent_run_id": self.parent_run_id,
             "replay_from": self.replay_from,
             "error": self.error,
+            "pending_approval_path": self.pending_approval_path,
             "final_output": self.final_output,
             "results": {
                 node_id: result.to_dict()

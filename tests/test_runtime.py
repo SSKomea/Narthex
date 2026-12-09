@@ -8,6 +8,7 @@ from pathlib import Path
 import _bootstrap  # noqa: F401
 
 from narthex.audit import read_events, verify_audit
+from narthex.errors import NarthexError
 from narthex.models import Topology
 from narthex.runtime.agents import AgentOutput, AgentRegistry, FunctionAgent, build_demo_registry
 from narthex.runtime.approval import RecordingApprovalProvider
@@ -31,6 +32,27 @@ def build_mixed_runtime(tmp: str, **kwargs) -> NarthexRuntime:
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_manual_denial_stops_without_writing_and_prevents_reuse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = build_mixed_runtime(tmp)
+            waiting = runtime.run(TASK, options=RuntimeOptions(manual_approval=True))
+            self.assertEqual(waiting.status, "pending_approval")
+            path = Path(waiting.pending_approval_path)
+            original = path.read_bytes()
+            path.write_bytes(original + b" ")
+            with self.assertRaisesRegex(NarthexError, "changed"):
+                runtime.resume(path, decision="approve")
+            path.write_bytes(original)
+
+            blocked = runtime.resume(path, decision="deny", rationale="需要补充回滚计划")
+            self.assertEqual(blocked.status, "blocked")
+            self.assertEqual(blocked.run_id, waiting.run_id)
+            self.assertIn("需要补充回滚计划", blocked.error)
+            self.assertFalse((Path(blocked.run_dir) / "artifacts" / "approved-change.md").exists())
+            self.assertTrue(verify_audit(blocked.audit_path)[0])
+            with self.assertRaisesRegex(NarthexError, "no longer current"):
+                runtime.resume(path, decision="approve")
+
     def test_runtime_options_merge_preserves_explicit_values(self) -> None:
         base = RuntimeOptions(auto_approve=False, max_rounds=2)
         merged = base.merged(RuntimeOptions(run_id="branch"))

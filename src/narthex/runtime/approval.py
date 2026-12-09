@@ -22,7 +22,9 @@ class ApprovalContext:
 
 
 class ApprovalProvider(Protocol):
-    def decide(self, context: ApprovalContext) -> Review: ...
+    def decide(self, context: ApprovalContext) -> Review | None:
+        """Return None to wait for a human decision."""
+        ...
 
 
 class AutoApprovalProvider:
@@ -37,24 +39,33 @@ class AutoApprovalProvider:
         auto_approve: bool = True,
         approved_nodes: frozenset[str] | set[str] | tuple[str, ...] = (),
         denied_nodes: frozenset[str] | set[str] | tuple[str, ...] = (),
+        *,
+        wait_for_human: bool = False,
     ) -> None:
         self.auto_approve = auto_approve
         self.approved_nodes = frozenset(approved_nodes)
         self.denied_nodes = frozenset(denied_nodes)
+        self.wait_for_human = wait_for_human
 
-    def decide(self, context: ApprovalContext) -> Review:
+    def decide(self, context: ApprovalContext) -> Review | None:
         if context.node.id in self.denied_nodes:
             return Review(
                 ReviewDecision.DENY,
                 "节点被显式列入拒绝列表",
                 token_cost=1,
             )
-        if self.auto_approve or context.node.id in self.approved_nodes:
+        if context.node.id in self.approved_nodes or (
+            self.auto_approve and not self.wait_for_human
+        ):
             return Review(
                 ReviewDecision.APPROVE,
-                "策略审批通过" if self.auto_approve else "节点已由调用者预先批准",
+                "节点已由调用者预先批准"
+                if context.node.id in self.approved_nodes
+                else "策略审批通过",
                 token_cost=1,
             )
+        if self.wait_for_human:
+            return None
         return Review(
             ReviewDecision.ESCALATE,
             "未提供人工审批决定，升级处理",

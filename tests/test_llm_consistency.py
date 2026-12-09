@@ -204,6 +204,13 @@ class LLMAgentConsistencyTests(unittest.TestCase):
         self.assertIs(review.decision, ReviewDecision.ENDORSE)
         self.assertIn("确定性兜底", review.rationale)
 
+    def test_cathedral_review_provider_failure_escalates(self) -> None:
+        provider = ScriptedProvider([LLMProviderError("network down")])
+        agent = LLMAgent(_agent_spec("reviewer"), provider)
+        review = agent.review(_review_context(Mode.CATHEDRAL))
+        self.assertIs(review.decision, ReviewDecision.ESCALATE)
+        self.assertIn("审批模型不可用", review.rationale)
+
 
 class ProviderTests(unittest.TestCase):
     def test_openai_payload_shape(self) -> None:

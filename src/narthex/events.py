@@ -14,6 +14,8 @@ class EventKind:
     RUN_COMPLETED = "run_completed"
     RUN_BLOCKED = "run_blocked"
     RUN_FAILED = "run_failed"
+    RUN_PENDING_APPROVAL = "run_pending_approval"
+    RUN_RESUMED = "run_resumed"
     REPLAY_STARTED = "replay_started"
     REPLAY_COMPLETED = "replay_completed"
 
